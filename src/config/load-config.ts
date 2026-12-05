@@ -111,11 +111,19 @@ export async function loadConfig(
     excludePatterns = rawConfig.exclude;
   }
 
+  const baseline = overrides?.baseline ?? rawConfig.baseline;
+  if (baseline !== undefined && (typeof baseline !== "string" || !baseline.trim())) {
+    throw new Error("Baseline path must be a non-empty string.");
+  }
+
   return {
     source: sourcePatterns,
     openapi: openapiPath,
     exclude: excludePatterns,
     basePath: overrides?.basePath !== undefined ? overrides.basePath : rawConfig.basePath,
-    failOn: overrides?.failOn ?? rawConfig.failOn ?? "error"
+    failOn: overrides?.failOn ?? rawConfig.failOn ?? "error",
+    ...(baseline === undefined ? {} : {
+      baseline: path.resolve(overrides?.baseline !== undefined ? cwd : baseDir, baseline),
+    }),
   };
 }

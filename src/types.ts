@@ -56,9 +56,26 @@ export interface Discrepancy {
   specLocation?: { file: string; line?: number };
   message: string;
   suggestion: string;
+  baselineStatus?: "new" | "existing";
 }
 
-export type LimitationType = "UNSUPPORTED_PATTERN" | "PARSE_ERROR" | "DYNAMIC_ROUTE";
+export interface BaselineEntry {
+  type: DiscrepancyType;
+  method: HttpMethod;
+  path: string;
+  direction: "source" | "openapi";
+  severity: DiscrepancySeverity;
+}
+
+export interface BaselineComparison {
+  newCount: number;
+  existingCount: number;
+  resolved: BaselineEntry[];
+  unverified: BaselineEntry[];
+  scopeChanged?: boolean;
+}
+
+export type LimitationType = "UNSUPPORTED_PATTERN" | "PARSE_ERROR" | "DYNAMIC_ROUTE" | "UNRESOLVED_SPEC_PATH";
 
 export interface AnalysisLimitation {
   type: LimitationType;
@@ -79,6 +96,7 @@ export interface OpenApiInventory {
   specFile: string;
   version: string;
   unresolvedRefs?: string[];
+  unresolvedPaths?: string[];
 }
 
 export interface ComparisonSummary {
@@ -97,6 +115,7 @@ export interface ComparisonResult {
   discrepancies: Discrepancy[];
   limitations: AnalysisLimitation[];
   summary: ComparisonSummary;
+  baseline?: BaselineComparison;
 }
 
 export interface SpecSyncConfig {
@@ -105,6 +124,7 @@ export interface SpecSyncConfig {
   exclude?: string[];
   basePath?: string;
   failOn?: "error" | "warning" | "never";
+  baseline?: string;
 }
 
 export interface CheckOptions {
@@ -116,4 +136,5 @@ export interface CheckOptions {
   failOn?: "error" | "warning" | "never";
   quiet?: boolean;
   githubAnnotations?: boolean;
+  baseline?: string;
 }

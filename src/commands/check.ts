@@ -1,5 +1,6 @@
 import path from "node:path";
 import pc from "picocolors";
+import { baselineScope, readBaseline } from "../config/baseline-file.js";
 import { loadConfig } from "../config/load-config.js";
 import { discoverSourceFiles } from "../discovery/source-files.js";
 import { extractExpressRoutes } from "../extractors/express-routes.js";
@@ -15,13 +16,9 @@ import type {
   SpecSyncConfig,
 } from "../types.js";
 
-/**
- * Programmatically runs the SpecSync route-to-spec check and returns the ComparisonResult.
- */
-export async function runCheck(
-  options: CheckOptions = {},
-  cwd: string = process.cwd()
-): Promise<ComparisonResult> {
+export type ScanOptions = Omit<CheckOptions, "source"> & { source?: string | string[] };
+
+export async function resolveCheckConfig(options: ScanOptions, cwd: string) {
   // Normalize CLI overrides
   const overrides: Partial<SpecSyncConfig> = {};
 
@@ -34,18 +31,20 @@ export async function runCheck(
   if (options.failOn) {
     overrides.failOn = options.failOn;
   }
+  if (options.baseline !== undefined) {
+    overrides.baseline = options.baseline;
+  }
   if (options.source) {
     if (typeof options.source === "string") {
-      overrides.source = (options.source as string)
+      overrides.source = options.source
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-    } else if (Array.isArray(options.source)) {
+    } else {
       overrides.source = options.source;
     }
   }
 
-  // 1. Load configuration (with CLI overrides taking precedence)
   const config = await loadConfig(cwd, options.config, overrides);
 
   // If explicit config path was provided, discover source files relative to its directory
@@ -53,25 +52,38 @@ export async function runCheck(
     ? path.dirname(path.resolve(cwd, options.config))
     : cwd;
 
-  // 2. Discover Express route source files
+  return { config, baseDir };
+}
+
+export async function scanRoutes(config: SpecSyncConfig, baseDir: string) {
   const filePaths = await discoverSourceFiles({
     cwd: baseDir,
     sourcePatterns: config.source,
     excludePatterns: config.exclude,
   });
 
-  // 3. Statically extract Express routes via AST
   const sourceInventory = await extractExpressRoutes(filePaths, config.basePath);
-
-  // 4. Parse OpenAPI specification document
   const specInventory = await parseOpenApiSpec(config.openapi, config.basePath);
+  return { sourceInventory, specInventory };
+}
 
-  // 5. Deterministically compare source routes against OpenAPI operations
-  const result = compareRoutes(sourceInventory, specInventory, {
+/**
+ * Programmatically runs the SpecSync route-to-spec check and returns the ComparisonResult.
+ */
+export async function runCheck(
+  options: CheckOptions = {},
+  cwd: string = process.cwd()
+): Promise<ComparisonResult> {
+  const { config, baseDir } = await resolveCheckConfig(options, cwd);
+  const baseline = config.baseline ? await readBaseline(config.baseline) : undefined;
+  const { sourceInventory, specInventory } = await scanRoutes(config, baseDir);
+  return compareRoutes(sourceInventory, specInventory, {
     failOn: config.failOn,
+    baseline: baseline && {
+      entries: baseline.entries,
+      scopeChanged: baseline.scope !== baselineScope(config, baseDir),
+    },
   });
-
-  return result;
 }
 
 /**
@@ -85,6 +97,7 @@ export async function checkCommand(
     source: rawOptions.source,
     openapi: rawOptions.openapi,
     basePath: rawOptions.basePath,
+    baseline: rawOptions.baseline,
     format: rawOptions.json ? "json" : "terminal",
     failOn: rawOptions.failOn,
     quiet: Boolean(rawOptions.quiet),

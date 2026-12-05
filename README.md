@@ -201,6 +201,22 @@ You can customize its behavior using a `specsync.json` file in your project root
 | `exclude` | `string[]` | `["**/node_modules/**"...]` | Glob patterns to ignore during file discovery. |
 | `basePath` | `string` | Auto-detected | Base path prefix to strip from OpenAPI routes or prepend to code routes. |
 | `failOn` | `"error" \| "warning" \| "never"` | `"error"` | Threshold determining when the CLI process exits with non-zero code. |
+| `baseline` | `string` | Unset | Path to a drift baseline, relative to the configuration file. |
+
+### Adopt the check with existing drift
+
+Record the findings you already know about, then use that file in pull request checks.
+
+```sh
+specsync baseline create
+specsync check --baseline specsync-baseline.json
+```
+
+Commit `specsync-baseline.json` and set `"baseline": "specsync-baseline.json"` in `specsync.json` to use the baseline on every check. Both baseline commands accept the same `--config`, `--source`, `--openapi`, and `--base-path` options as `check`. To choose another location, set `baseline` in the config before creating the file or pass `--baseline <path>` relative to your working directory.
+
+SpecSync scans the full service on each check and leads with new drift. It applies `failOn` to new findings, including findings whose severity increased, and still reports analysis limitations. With `failOn: "warning"`, analysis limitations also fail the check. The terminal, `check --json`, and `runCheck` report new, existing, resolved, and unverified findings. A configured baseline that cannot be read or validated causes a setup error.
+
+After fixing accepted drift, use `specsync baseline prune` to remove resolved entries from the configured baseline. If the scan scope changes or coverage is incomplete, absent entries stay in the file as unverified. Once an entry is pruned, the same drift will be new if it returns. `baseline create` writes a fresh file and refuses to overwrite an existing one.
 
 ---
 
@@ -217,6 +233,7 @@ Options:
   -s, --source <globs>    Source glob patterns or directories (comma-separated)
   --openapi <path>        Path to OpenAPI spec file
   --base-path <prefix>    API base path prefix
+  --baseline <path>      Path to the drift baseline file
   --json                  Output report as JSON instead of terminal format
   --fail-on <level>       Fail on: error | warning | never (default: error)
   -q, --quiet             Suppress output, only communicate status via exit code
@@ -229,9 +246,8 @@ Options:
 
 | Exit Code | Meaning |
 | :---: | :--- |
-| **`0`** | Clean match (or drift within allowed `--fail-on` threshold). |
-| **`1`** | Route/spec drift detected (undocumented routes or stale operations). |
-| **`2`** | Fatal configuration error, invalid CLI arguments, or missing specification file. |
+| **`0`** | The check passed at the configured failure threshold. |
+| **`1`** | The check found drift or limitations at the configured threshold, or encountered a setup error such as an unreadable baseline. |
 
 ---
 

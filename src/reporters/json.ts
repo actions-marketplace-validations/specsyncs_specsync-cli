@@ -7,6 +7,7 @@ export interface JsonReportPayload {
   summary: ComparisonSummary;
   discrepancies: Discrepancy[];
   limitations: AnalysisLimitation[];
+  baseline?: ComparisonResult["baseline"];
 }
 
 export interface JsonReportOptions {
@@ -30,6 +31,7 @@ export function formatJsonReport(
     summary: result.summary,
     discrepancies: result.discrepancies,
     limitations: result.limitations,
+    ...(result.baseline && { baseline: result.baseline }),
   };
 
   return JSON.stringify(payload, null, pretty ? 2 : undefined);

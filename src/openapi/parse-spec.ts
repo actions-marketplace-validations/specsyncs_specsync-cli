@@ -41,6 +41,7 @@ export async function parseOpenApiSpec(
   const version = doc.openapi || doc.swagger || "3.0.0";
   const operations: OpenApiOperation[] = [];
   const unresolvedRefs: string[] = [];
+  const unresolvedPaths: string[] = [];
 
   const paths = doc.paths;
   if (!paths || typeof paths !== "object") {
@@ -79,13 +80,14 @@ export async function parseOpenApiSpec(
       continue;
     }
 
+    const normalizedPath = normalizePath(rawPath, effectiveBasePath);
+
     // Check for $ref on the path item level
     if ("$ref" in pathItem && typeof (pathItem as any).$ref === "string") {
       unresolvedRefs.push((pathItem as any).$ref);
+      unresolvedPaths.push(normalizedPath);
       continue;
     }
-
-    const normalizedPath = normalizePath(rawPath, effectiveBasePath);
 
     for (const [key, opItem] of Object.entries(pathItem)) {
       const lowerMethod = key.toLowerCase();
@@ -115,6 +117,7 @@ export async function parseOpenApiSpec(
     operations,
     specFile: specFilePath,
     version: String(version),
-    unresolvedRefs
+    unresolvedRefs,
+    ...(unresolvedPaths.length > 0 && { unresolvedPaths }),
   };
 }
