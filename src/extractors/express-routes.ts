@@ -737,6 +737,16 @@ function extractRoutesFromFile(
     return { file: filePath, line: line + 1, column: character + 1 };
   }
 
+  function recordDynamicRoute(node: ts.CallExpression, pathExpression: ts.Expression, location: SourceLocation) {
+    limitations.push({
+      type: "DYNAMIC_ROUTE",
+      file: filePath,
+      location,
+      message: `Dynamic route path "${pathExpression.getText(sourceFile)}" could not be statically resolved.`,
+      snippet: node.getText(sourceFile).slice(0, 120),
+    });
+  }
+
   function recordRoute(
     methodName: string,
     rawRoutePath: string,
@@ -816,17 +826,13 @@ function extractRoutesFromFile(
                   ts.isNoSubstitutionTemplateLiteral(elem)
                 ) {
                   recordRoute(methodName, elem.text, calleeVar, location);
+                } else {
+                  recordDynamicRoute(node, elem, location);
                 }
               }
             } else {
               // Dynamic path — variable, function call, etc.
-              limitations.push({
-                type: "DYNAMIC_ROUTE",
-                file: filePath,
-                location,
-                message: `Dynamic route path "${firstArg.getText(sourceFile)}" could not be statically resolved.`,
-                snippet: node.getText(sourceFile).slice(0, 120),
-              });
+              recordDynamicRoute(node, firstArg, location);
             }
           }
         }
@@ -836,18 +842,16 @@ function extractRoutesFromFile(
           const args = node.arguments;
           if (args.length === 1) {
             const firstArg = args[0];
+            const methods = collectRouteChainMethods(node);
             if (
               ts.isStringLiteral(firstArg) ||
               ts.isNoSubstitutionTemplateLiteral(firstArg)
             ) {
-              collectRouteChain(
-                node,
-                firstArg.text,
-                calleeVar,
-                sourceFile,
-                getLocation(node),
-                recordRoute
-              );
+              for (const method of methods) {
+                recordRoute(method, firstArg.text, calleeVar, getLocation(node));
+              }
+            } else if (methods.length > 0) {
+              recordDynamicRoute(node, firstArg, getLocation(node));
             }
           }
         }
@@ -863,34 +867,24 @@ function extractRoutesFromFile(
 
 // ─── app.route() chaining ──────────────────────────────────────────────────
 
-function collectRouteChain(
-  routeCallNode: ts.CallExpression,
-  routePath: string,
-  calleeVar: string | undefined,
-  sourceFile: ts.SourceFile,
-  location: SourceLocation,
-  recordRoute: (
-    method: string,
-    path: string,
-    callee: string | undefined,
-    loc: SourceLocation
-  ) => void
-) {
+function collectRouteChainMethods(routeCallNode: ts.CallExpression): string[] {
+  const methods: string[] = [];
   let current: ts.Node = routeCallNode.parent;
 
   while (current && ts.isPropertyAccessExpression(current)) {
     const chainedMethod = current.name.text.toLowerCase();
     const chainCallNode = current.parent;
 
-    if (ts.isCallExpression(chainCallNode)) {
+    if (ts.isCallExpression(chainCallNode) && chainCallNode.expression === current) {
       if (SUPPORTED_HTTP_METHODS.has(chainedMethod) || chainedMethod === "all") {
-        recordRoute(chainedMethod, routePath, calleeVar, location);
+        methods.push(chainedMethod);
       }
       current = chainCallNode.parent;
     } else {
       break;
     }
   }
+  return methods;
 }
 
 function isChainedFromRoute(expr: ts.Expression): boolean {

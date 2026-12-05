@@ -45,6 +45,7 @@ export function formatGitHubAnnotations(
   const commands: string[] = [];
 
   for (const d of result.discrepancies) {
+    if (d.baselineStatus === "existing") continue;
     const level = d.severity === "error" ? "error" : "warning";
     const loc = d.sourceLocation || d.specLocation;
     const file = loc?.file ? normalizeFilePath(loc.file, cwd) : "";

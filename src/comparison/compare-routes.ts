@@ -1,4 +1,6 @@
 import type {
+  AnalysisLimitation,
+  BaselineEntry,
   ComparisonResult,
   ComparisonSummary,
   Discrepancy,
@@ -8,6 +10,7 @@ import type {
   RouteInventory,
   SourceRoute
 } from "../types.js";
+import { compareBaseline } from "./baseline.js";
 
 function makeRouteKey(method: HttpMethod, normalizedPath: string): string {
   return `${method.toUpperCase()} ${normalizedPath}`;
@@ -15,6 +18,7 @@ function makeRouteKey(method: HttpMethod, normalizedPath: string): string {
 
 export interface CompareOptions {
   failOn?: "error" | "warning" | "never";
+  baseline?: { entries: BaselineEntry[]; scopeChanged?: boolean };
 }
 
 /**
@@ -27,6 +31,7 @@ export function compareRoutes(
 ): ComparisonResult {
   const discrepancies: Discrepancy[] = [];
   const hasLimitations = sourceInventory.limitations.length > 0;
+  const unresolvedPaths = new Set(options.baseline ? specInventory.unresolvedPaths : []);
 
   // Group source routes by key: "METHOD /path" and by path: "/path" -> Set of methods
   const sourceMap = new Map<string, SourceRoute>();
@@ -61,7 +66,7 @@ export function compareRoutes(
 
   // 1. Check for Undocumented Routes & Method Mismatches in Source
   for (const [key, sourceRoute] of sourceMap.entries()) {
-    if (!specMap.has(key)) {
+    if (!specMap.has(key) && !unresolvedPaths.has(sourceRoute.normalizedPath)) {
       // The exact (method, path) pair is missing from OpenAPI
       const pathInSpec = specPathMethods.has(sourceRoute.normalizedPath);
 
@@ -141,14 +146,29 @@ export function compareRoutes(
   const undocumentedCount = discrepancies.filter((d) => d.type === "UNDOCUMENTED_ROUTE").length;
   const staleCount = discrepancies.filter((d) => d.type === "STALE_SPEC_PATH").length;
   const methodMismatchCount = discrepancies.filter((d) => d.type === "METHOD_MISMATCH").length;
-  const errorCount = discrepancies.filter((d) => d.severity === "error").length;
+  const limitations = unresolvedPaths.size === 0
+    ? sourceInventory.limitations
+    : [...sourceInventory.limitations, ...Array.from(unresolvedPaths, (path): AnalysisLimitation => ({
+      type: "UNRESOLVED_SPEC_PATH",
+      file: specInventory.specFile,
+      message: `OpenAPI path "${path}" uses a path item reference that could not be inspected.`,
+    }))];
+  const baselineComparison = options.baseline && compareBaseline(
+    discrepancies,
+    options.baseline.entries,
+    Boolean(options.baseline.scopeChanged)
+      || limitations.length > 0
+      || sourceInventory.filesScanned === 0
+      || Boolean(specInventory.unresolvedRefs?.length),
+  );
+  const findingsToGate = baselineComparison?.newFindings ?? discrepancies;
 
   const failOn = options.failOn ?? "error";
   let hasErrors = false;
   if (failOn === "error") {
-    hasErrors = errorCount > 0;
+    hasErrors = findingsToGate.some((d) => d.severity === "error");
   } else if (failOn === "warning") {
-    hasErrors = discrepancies.length > 0 || sourceInventory.limitations.length > 0;
+    hasErrors = findingsToGate.length > 0 || limitations.length > 0;
   } else {
     hasErrors = false;
   }
@@ -160,14 +180,22 @@ export function compareRoutes(
     undocumentedCount,
     staleCount,
     methodMismatchCount,
-    limitationsCount: sourceInventory.limitations.length,
+    limitationsCount: limitations.length,
     hasErrors,
     exitCode: hasErrors ? 1 : 0
   };
 
   return {
-    discrepancies,
-    limitations: sourceInventory.limitations,
-    summary
+    discrepancies: baselineComparison
+      ? [...baselineComparison.newFindings, ...baselineComparison.existingFindings]
+      : discrepancies,
+    limitations,
+    summary,
+    ...(baselineComparison && {
+      baseline: {
+        ...baselineComparison.baseline,
+        ...(options.baseline?.scopeChanged && { scopeChanged: true }),
+      },
+    }),
   };
 }
