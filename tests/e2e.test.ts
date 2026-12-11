@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect } from "vitest";
 import { runCheck } from "../src/commands/check.js";
+import { version } from "../src/version.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -11,9 +14,7 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const SCENARIOS = path.join(__dirname, "fixtures", "scenarios");
 const CLI_PATH = path.join(ROOT_DIR, "src", "cli.ts");
 
-const TSX_CLI = path.join(ROOT_DIR, "node_modules", "tsx", "dist", "cli.mjs");
-
-// Helper to execute the CLI via tsx directly with Node
+// Register tsx in the child so it can execute the TypeScript entry point.
 async function runCli(args: string[], env: NodeJS.ProcessEnv = {}): Promise<{
   stdout: string;
   stderr: string;
@@ -22,11 +23,11 @@ async function runCli(args: string[], env: NodeJS.ProcessEnv = {}): Promise<{
   try {
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
-      [TSX_CLI, CLI_PATH, ...args],
+      ["--import", "tsx", CLI_PATH, ...args],
       {
         cwd: ROOT_DIR,
         timeout: 15000,
-        env: { ...process.env, NO_COLOR: "1", ...env },
+        env: { ...process.env, NO_COLOR: "1", GITHUB_ACTIONS: "false", ...env },
       }
     );
     return { stdout, stderr, exitCode: 0 };
@@ -126,6 +127,202 @@ describe("e2e: programmatic runCheck across scenarios", () => {
   });
 });
 
+describe("e2e: Express drift baseline", () => {
+  let workspace: string;
+  let config: string;
+  let baseline: string;
+  let app: string;
+
+  beforeEach(async () => {
+    workspace = await fs.mkdtemp(path.join(os.tmpdir(), "specsync baseline "));
+    await fs.cp(path.join(SCENARIOS, "undocumented-route"), workspace, { recursive: true });
+    config = path.join(workspace, "specsync.json");
+    baseline = path.join(workspace, "known drift.json");
+    app = path.join(workspace, "app.ts");
+    await fs.writeFile(config, JSON.stringify({
+      source: ["app.ts"],
+      openapi: "openapi.yaml",
+      baseline: "known drift.json",
+    }));
+  });
+
+  afterEach(async () => {
+    await fs.rm(workspace, { recursive: true, force: true });
+  });
+
+  it("acknowledges existing drift across a line move and fails until a new route is documented", async () => {
+    const created = await runCli(["baseline", "create", "-c", config]);
+    expect(created.exitCode, created.stderr).toBe(0);
+    expect(JSON.parse(await fs.readFile(baseline, "utf8"))).toEqual({
+      version: 1,
+      scope: expect.stringMatching(/^[a-f0-9]{64}$/),
+      entries: [{
+        type: "UNDOCUMENTED_ROUTE",
+        method: "DELETE",
+        path: "/users/{id}",
+        direction: "source",
+        severity: "error",
+      }],
+    });
+
+    const unchanged = await runCli(["check", "-c", config, "--json"]);
+    expect(unchanged.exitCode).toBe(0);
+    expect(JSON.parse(unchanged.stdout)).toMatchObject({
+      baseline: { newCount: 0, existingCount: 1, resolved: [], unverified: [] },
+      discrepancies: [{ baselineStatus: "existing" }],
+    });
+
+    const originalApp = await fs.readFile(app, "utf8");
+    await fs.writeFile(app, "\n\n" + originalApp);
+    const moved = await runCheck({ config }, workspace);
+    expect(moved.summary.exitCode).toBe(0);
+    expect(moved.discrepancies[0]).toMatchObject({
+      baselineStatus: "existing",
+      sourceLocation: { line: 11 },
+    });
+
+    await fs.appendFile(app, '\napp.post("/z-invoices", (req, res) => res.sendStatus(201));\n');
+    const terminal = await runCli(["check", "-c", config]);
+    expect(terminal.exitCode).toBe(1);
+    expect(terminal.stdout).toContain("1 new · 1 existing · 0 resolved");
+    expect(terminal.stdout).toContain("POST /z-invoices");
+    expect(terminal.stdout.indexOf("POST /z-invoices"))
+      .toBeLessThan(terminal.stdout.indexOf("DELETE /users/{id}"));
+    const newOnly = await runCli(["check", "-c", config, "--github-annotations"]);
+    expect(newOnly.stdout.match(/^::error /gm)).toHaveLength(1);
+    expect(newOnly.stdout).toMatch(/^::error .*POST \/z-invoices/m);
+
+    await fs.appendFile(path.join(workspace, "openapi.yaml"), [
+      "  /z-invoices:", "    post:", "      responses:", '        "201":', "          description: Created", "",
+    ].join("\n"));
+    const fixed = await runCli(["check", "-c", config, "--json"]);
+    expect(fixed.exitCode).toBe(0);
+    expect(JSON.parse(fixed.stdout).baseline).toMatchObject({ newCount: 0, existingCount: 1 });
+  }, 20_000);
+
+  it("reports a setup error for missing, unreadable, or malformed baselines", async () => {
+    const check = ["check", "-c", config, "--json"];
+    const missing = await runCli(check);
+    expect(missing.exitCode).toBe(1);
+    expect(JSON.parse(missing.stdout).error).toMatch(/baseline.*known drift\.json/i);
+
+    await fs.mkdir(baseline);
+    const unreadable = await runCli(check);
+    expect(unreadable.exitCode).toBe(1);
+    expect(JSON.parse(unreadable.stdout).error).toMatch(/baseline.*known drift\.json/i);
+
+    await fs.rmdir(baseline);
+    await fs.writeFile(baseline, JSON.stringify({ version: 1, scope: "0".repeat(64), entries: [{}] }));
+    const malformed = await runCli(check);
+    expect(malformed.exitCode).toBe(1);
+    expect(JSON.parse(malformed.stdout).error).toMatch(/baseline.*entry/i);
+  });
+
+  it("preserves the original snapshot until explicit pruning and detects reintroduced drift", async () => {
+    const original = await fs.readFile(app, "utf8");
+    const create = ["baseline", "create", "-c", config];
+    expect((await runCli(create)).exitCode).toBe(0);
+    const saved = await fs.readFile(baseline, "utf8");
+
+    await fs.copyFile(path.join(SCENARIOS, "all-match", "app.ts"), app);
+    await fs.copyFile(path.join(SCENARIOS, "all-match", "openapi.yaml"), path.join(workspace, "openapi.yaml"));
+    const fixed = await runCheck({ config }, workspace);
+    expect(fixed.baseline?.resolved).toMatchObject([{ method: "DELETE", path: "/users/{id}" }]);
+    expect(await fs.readFile(baseline, "utf8")).toBe(saved);
+    expect((await runCli(create)).exitCode).toBe(1);
+    expect(await fs.readFile(baseline, "utf8")).toBe(saved);
+
+    await fs.appendFile(app, '\nconst dynamicPath = process.env.ROUTE;\napp.route(dynamicPath).delete(() => {});\n');
+    const limited = await runCheck({ config }, workspace);
+    expect(limited.limitations).toHaveLength(1);
+    expect(limited.baseline).toMatchObject({ resolved: [], unverified: [{ path: "/users/{id}" }] });
+    const prune = ["baseline", "prune", "-c", config];
+    expect((await runCli(prune)).exitCode).toBe(0);
+    expect(await fs.readFile(baseline, "utf8")).toBe(saved);
+
+    await fs.copyFile(path.join(SCENARIOS, "all-match", "app.ts"), app);
+    if (process.platform !== "win32") {
+      const link = path.join(workspace, "baseline link.json");
+      await fs.chmod(baseline, 0o600);
+      await fs.symlink(baseline, link);
+      expect((await runCli([...prune, "--baseline", link])).exitCode).toBe(0);
+      expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
+      expect((await fs.stat(baseline)).mode & 0o777).toBe(0o600);
+    } else {
+      expect((await runCli(prune)).exitCode).toBe(0);
+    }
+    expect(JSON.parse(await fs.readFile(baseline, "utf8")).entries).toEqual([]);
+
+    await fs.copyFile(path.join(SCENARIOS, "undocumented-route", "openapi.yaml"), path.join(workspace, "openapi.yaml"));
+    await fs.writeFile(app, original);
+    const reintroduced = await runCheck({ config }, workspace);
+    expect(reintroduced.summary.exitCode).toBe(1);
+    expect(reintroduced.discrepancies[0].baselineStatus).toBe("new");
+  }, 20_000);
+
+  it("leaves drift unverified when a check covers fewer source files than the baseline", async () => {
+    await fs.rename(app, path.join(workspace, "routes.ts"));
+    await fs.copyFile(path.join(SCENARIOS, "all-match", "app.ts"), app);
+    await fs.writeFile(config, JSON.stringify({
+      source: ["app.ts", "routes.ts"],
+      openapi: "openapi.yaml",
+      baseline: "known drift.json",
+    }));
+    const created = await runCli(["baseline", "create", "-c", config]);
+    expect(created.exitCode, created.stderr).toBe(0);
+    const saved = await fs.readFile(baseline, "utf8");
+
+    const narrowed = await runCheck({ config, source: ["app.ts"] }, workspace);
+    expect(narrowed.baseline).toMatchObject({
+      scopeChanged: true,
+      resolved: [],
+      unverified: [{ method: "DELETE", path: "/users/{id}" }],
+    });
+    const pruned = await runCli(["baseline", "prune", "-c", config, "--source", "app.ts"]);
+    expect(pruned.exitCode, pruned.stderr).toBe(0);
+    expect(await fs.readFile(baseline, "utf8")).toBe(saved);
+  });
+
+  it("reports referenced OpenAPI paths as unverified and still catches unrelated new drift", async () => {
+    const spec = path.join(workspace, "openapi.yaml");
+    await fs.copyFile(path.join(SCENARIOS, "method-mismatch", "app.ts"), app);
+    await fs.copyFile(path.join(SCENARIOS, "method-mismatch", "openapi.yaml"), spec);
+    const created = await runCli(["baseline", "create", "-c", config]);
+    expect(created.exitCode, created.stderr).toBe(0);
+
+    await fs.writeFile(spec, [
+      "openapi: 3.0.3", "paths:", "  /orders:", "    $ref: './orders.yaml'", "",
+    ].join("\n"));
+    const limited = await runCheck({ config }, workspace);
+    expect(limited.summary.exitCode).toBe(0);
+    expect(limited.discrepancies).toEqual([]);
+    expect(limited.limitations).toMatchObject([{ type: "UNRESOLVED_SPEC_PATH" }]);
+    expect(limited.baseline?.unverified.length).toBeGreaterThan(0);
+
+    await fs.appendFile(app, '\napp.get(["/new", process.env.OTHER_ROUTE], () => {});\n');
+    const newDrift = await runCheck({ config }, workspace);
+    expect(newDrift.summary.exitCode).toBe(1);
+    expect(newDrift.discrepancies).toMatchObject([{ path: "/new", baselineStatus: "new" }]);
+    expect(newDrift.limitations).toContainEqual(expect.objectContaining({ type: "DYNAMIC_ROUTE" }));
+  });
+
+  it("flags severity increases at the existing thresholds", async () => {
+    const scenario = path.join(SCENARIOS, "dynamic-routes-warning");
+    await fs.copyFile(path.join(scenario, "app.ts"), app);
+    await fs.copyFile(path.join(scenario, "openapi.yaml"), path.join(workspace, "openapi.yaml"));
+    const created = await runCli(["baseline", "create", "-c", config]);
+    expect(created.exitCode, created.stderr).toBe(0);
+
+    const source = await fs.readFile(app, "utf8");
+    await fs.writeFile(app, source.replace(/app\.get\(dynamicEndpoint,[\s\S]*?\n\}\);\n/, ""));
+    const current = await runCheck({ config }, workspace);
+    expect(current.baseline).toMatchObject({ newCount: 1, existingCount: 0, resolved: [] });
+    expect(current.discrepancies[0]).toMatchObject({ severity: "error", baselineStatus: "new" });
+    expect(current.summary.exitCode).toBe(1);
+    expect((await runCheck({ config, failOn: "never" }, workspace)).summary.exitCode).toBe(0);
+  });
+});
+
 // ─── 2. Process-Level CLI Invocations ───────────────────────────────────────
 
 describe("e2e: CLI process execution", () => {
@@ -174,7 +371,7 @@ describe("e2e: CLI process execution", () => {
 
     expect(exitCode).toBe(1);
     const parsed = JSON.parse(stdout);
-    expect(parsed.specsync).toBe("0.1.0");
+    expect(parsed.specsync).toBe(version);
     expect(parsed.summary.exitCode).toBe(1);
     expect(parsed.discrepancies).toHaveLength(1);
     expect(parsed.discrepancies[0].type).toBe("UNDOCUMENTED_ROUTE");

@@ -1,4 +1,5 @@
 import type { ComparisonResult, ComparisonSummary, Discrepancy, AnalysisLimitation } from "../types.js";
+import { version } from "../version.js";
 
 export interface JsonReportPayload {
   specsync: string;
@@ -6,14 +7,13 @@ export interface JsonReportPayload {
   summary: ComparisonSummary;
   discrepancies: Discrepancy[];
   limitations: AnalysisLimitation[];
+  baseline?: ComparisonResult["baseline"];
 }
 
 export interface JsonReportOptions {
   pretty?: boolean;
   timestamp?: string;
 }
-
-const SPECSYNC_VERSION = "0.1.0";
 
 /**
  * Formats a ComparisonResult into a structured JSON string.
@@ -26,11 +26,12 @@ export function formatJsonReport(
   const timestamp = options.timestamp ?? new Date().toISOString();
 
   const payload: JsonReportPayload = {
-    specsync: SPECSYNC_VERSION,
+    specsync: version,
     timestamp,
     summary: result.summary,
     discrepancies: result.discrepancies,
     limitations: result.limitations,
+    ...(result.baseline && { baseline: result.baseline }),
   };
 
   return JSON.stringify(payload, null, pretty ? 2 : undefined);

@@ -1,5 +1,6 @@
 import pc from "picocolors";
 import type { ComparisonResult, DiscrepancyType } from "../types.js";
+import { version } from "../version.js";
 
 export interface TerminalReportOptions {
   quiet?: boolean;
@@ -24,11 +25,20 @@ export function formatTerminalReport(
 
   const lines: string[] = [];
 
-  lines.push(pc.bold(pc.cyan("SpecSync")) + pc.dim(" v0.1.0 — static route/spec drift detector"));
+  lines.push(pc.bold(pc.cyan("SpecSync")) + pc.dim(` v${version} — static route/spec drift detector`));
   lines.push("");
 
-  // 1. Limitations section
-  if (result.limitations.length > 0) {
+  const baseline = result.baseline;
+  if (baseline) {
+    lines.push(pc.bold(`Baseline: ${baseline.newCount} new · ${baseline.existingCount} existing · ${baseline.resolved.length} resolved · ${baseline.unverified.length} unverified`));
+    if (baseline.scopeChanged) {
+      lines.push("The scan scope differs from the recorded baseline scope.");
+    }
+    lines.push("");
+  }
+
+  function appendLimitations(): void {
+    if (result.limitations.length === 0) return;
     lines.push(
       pc.yellow(pc.bold(`⚠  Analysis Limitations (${result.limitations.length})`))
     );
@@ -47,16 +57,19 @@ export function formatTerminalReport(
     lines.push("");
   }
 
-  // 2. Discrepancies section
+  if (!baseline) appendLimitations();
+
   if (result.discrepancies.length > 0) {
     for (const d of result.discrepancies) {
-      const isError = d.severity === "error";
-      const badge = isError
+      const badge = d.baselineStatus === "existing"
+        ? pc.dim(`EXISTING (${d.severity})`)
+        : d.severity === "error"
         ? pc.red(pc.bold("✖ ERROR"))
         : pc.yellow(pc.bold("⚠ WARN "));
       const typeLabel = TYPE_LABELS[d.type] || d.type;
+      const status = d.baselineStatus === "new" ? "NEW " : "";
 
-      lines.push(`${badge}  ${pc.bold(typeLabel)}`);
+      lines.push(`${status}${badge}  ${pc.bold(typeLabel)}`);
 
       // Method + Path
       const methodText = d.method ? pc.bold(pc.cyan(d.method)) + " " : "";
@@ -85,7 +98,25 @@ export function formatTerminalReport(
     }
   }
 
-  // 3. Summary Bar
+  if (baseline) {
+    for (const entry of baseline.resolved) {
+      lines.push(`Resolved: ${entry.method} ${entry.path} (${TYPE_LABELS[entry.type]}, ${entry.direction})`);
+    }
+    for (const entry of baseline.unverified) {
+      lines.push(`Unverified: ${entry.method} ${entry.path} (${TYPE_LABELS[entry.type]}, ${entry.direction})`);
+    }
+    if (baseline.unverified.length > 0) {
+      lines.push("Scan coverage was incomplete. Unverified findings remain in the baseline.");
+    }
+    if (baseline.resolved.length + baseline.unverified.length > 0) {
+      lines.push("");
+    }
+    appendLimitations();
+    lines.push(result.summary.hasErrors ? pc.red("✖ Check failed") : pc.green("✔ Check passed"));
+    lines.push(pc.dim(`Exit code: ${result.summary.exitCode}`));
+    return lines.join("\n");
+  }
+
   const errorCount = result.discrepancies.filter((d) => d.severity === "error").length;
   const warnCount = result.discrepancies.filter((d) => d.severity === "warning").length;
 
